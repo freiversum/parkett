@@ -85,9 +85,45 @@ pub fn join_subdir(base: &Path, sub: &str) -> PathBuf {
     base.join(p)
 }
 
+/// Start directory that still exists: `dir` itself, otherwise its nearest existing parent below
+/// `home`, otherwise `home`. A remembered folder (session, bookmark, template, `--working-directory`)
+/// may have been renamed or deleted since; the shell then started nowhere (VTE: spawn error,
+/// Flatpak: "Portal call failed … konnte nicht gewechselt werden"). Paths outside `home` are not
+/// walked up to `/` – a shell in `/` is no better guess than the home folder.
+pub fn existing_dir(dir: &Path, home: &Path, is_dir: impl Fn(&Path) -> bool) -> PathBuf {
+    if is_dir(dir) {
+        return dir.to_path_buf();
+    }
+    if dir.starts_with(home) {
+        let mut p = dir;
+        while let Some(parent) = p.parent() {
+            if !parent.starts_with(home) {
+                break;
+            }
+            if is_dir(parent) {
+                return parent.to_path_buf();
+            }
+            p = parent;
+        }
+    }
+    home.to_path_buf()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn existing_dir_falls_back() {
+        let home = Path::new("/home/a");
+        let have = |p: &Path| ["/home/a", "/home/a/w", "/tmp"].contains(&p.to_str().unwrap());
+        assert_eq!(existing_dir(Path::new("/tmp"), home, have), PathBuf::from("/tmp"));
+        assert_eq!(existing_dir(Path::new("/home/a/w/gone/deeper"), home, have), PathBuf::from("/home/a/w"));
+        assert_eq!(existing_dir(Path::new("/home/a/gone"), home, have), PathBuf::from("/home/a"));
+        assert_eq!(existing_dir(Path::new("/srv/gone"), home, have), PathBuf::from("/home/a"));
+        // "/home/ab" is not inside "/home/a"
+        assert_eq!(existing_dir(Path::new("/home/ab/x"), home, have), PathBuf::from("/home/a"));
+    }
 
     #[test]
     fn expand() {

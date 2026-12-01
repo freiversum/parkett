@@ -18,6 +18,52 @@ pub enum PasteResult {
     Failed(i32),
 }
 
+/// Granularity of a mouse selection, chosen by the click count like in VTE (GNOME Console):
+/// single click selects by character, double click by word, triple click by line. Dragging keeps
+/// the granularity of the press.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SelectUnit {
+    Char,
+    Word,
+    Line,
+}
+
+/// A point in screen coordinates (`x`, row counted from the top of the scrollback). Unlike viewport
+/// coordinates it stays on the same text while the view scrolls during a drag.
+pub type ScreenPoint = (u16, u64);
+
+/// Characters that end a word on double click. VTE counts letters, digits and its default word
+/// exceptions `-#%&+,./=?@\_~·` as word characters, so paths, e-mail addresses and most URLs are
+/// one word; everything else in printable ASCII separates words, plus white space.
+const WORD_BOUNDARIES: &[u32] = &[
+    ' ' as u32,
+    '\t' as u32,
+    0xa0,
+    '!' as u32,
+    '"' as u32,
+    '$' as u32,
+    '\'' as u32,
+    '(' as u32,
+    ')' as u32,
+    '*' as u32,
+    ':' as u32,
+    ';' as u32,
+    '<' as u32,
+    '>' as u32,
+    '[' as u32,
+    ']' as u32,
+    '^' as u32,
+    '`' as u32,
+    '{' as u32,
+    '|' as u32,
+    '}' as u32,
+    0x2502, /* │ */
+];
+
+fn key(p: ScreenPoint) -> (u64, u16) {
+    (p.1, p.0)
+}
+
 impl Terminal {
     fn viewport_ref(&self, x: u16, y: u16) -> Option<sys::GhosttyGridRef> {
         let p = sys::GhosttyPoint {
@@ -74,6 +120,119 @@ impl Terminal {
             return false;
         }
         self.set_selection(Some(&sel));
+        true
+    }
+
+    /// Screen coordinates of the viewport cell (`x`, `y`).
+    pub fn viewport_to_screen(&self, x: u16, y: u16) -> Option<ScreenPoint> {
+        self.ref_to_screen(&self.viewport_ref(x, y)?)
+    }
+
+    fn ref_to_screen(&self, r: &sys::GhosttyGridRef) -> Option<ScreenPoint> {
+        let mut c: sys::GhosttyPointCoordinate = unsafe { std::mem::zeroed() };
+        // SAFETY: live terminal, ref from this terminal, valid out pointer.
+        let ok = unsafe {
+            sys::ghostty_terminal_point_from_grid_ref(
+                self.raw(),
+                r,
+                sys::GhosttyPointTag_GHOSTTY_POINT_TAG_SCREEN,
+                &mut c,
+            )
+        } == 0;
+        ok.then_some((c.x, c.y as u64))
+    }
+
+    fn selection_to_screen(&self, sel: &sys::GhosttySelection) -> Option<(ScreenPoint, ScreenPoint)> {
+        Some((self.ref_to_screen(&sel.start)?, self.ref_to_screen(&sel.end)?))
+    }
+
+    /// First and last cell of the word under `p`; a run of separators counts as one word.
+    fn word_span(&self, p: ScreenPoint) -> (ScreenPoint, ScreenPoint) {
+        let Some(r) = self.screen_ref(p.0, p.1) else { return (p, p) };
+        let opts = sys::GhosttyTerminalSelectWordOptions {
+            size: std::mem::size_of::<sys::GhosttyTerminalSelectWordOptions>(),
+            ref_: r,
+            boundary_codepoints: WORD_BOUNDARIES.as_ptr(),
+            boundary_codepoints_len: WORD_BOUNDARIES.len(),
+        };
+        let mut sel: sys::GhosttySelection = unsafe { std::mem::zeroed() };
+        // SAFETY: options (and the static boundary list) and out pointer valid for the call.
+        if unsafe { sys::ghostty_terminal_select_word(self.raw(), &opts, &mut sel) } != 0 {
+            return (p, p);
+        }
+        self.selection_to_screen(&sel).unwrap_or((p, p))
+    }
+
+    /// The logical line under `p` (all rows joined by soft wraps), from the left edge of its first
+    /// row to the right edge of its last row – VTE selects whole rows, not only the text on them.
+    fn line_span(&self, p: ScreenPoint) -> (ScreenPoint, ScreenPoint) {
+        let last = self.size().0.saturating_sub(1);
+        let rows = self.screen_ref(p.0, p.1).and_then(|r| {
+            let opts = sys::GhosttyTerminalSelectLineOptions {
+                size: std::mem::size_of::<sys::GhosttyTerminalSelectLineOptions>(),
+                ref_: r,
+                whitespace: null(),
+                whitespace_len: 0,
+                semantic_prompt_boundary: false,
+            };
+            let mut sel: sys::GhosttySelection = unsafe { std::mem::zeroed() };
+            // SAFETY: options and out pointer valid for the call.
+            if unsafe { sys::ghostty_terminal_select_line(self.raw(), &opts, &mut sel) } != 0 {
+                return None;
+            }
+            self.selection_to_screen(&sel).map(|(a, b)| (a.1.min(b.1), a.1.max(b.1)))
+        });
+        // An empty row has no line to find: the row itself
+        let (top, bottom) = rows.unwrap_or((p.1, p.1));
+        ((0, top), (last, bottom))
+    }
+
+    fn set_screen_selection(&mut self, a: ScreenPoint, b: ScreenPoint, rectangle: bool) -> bool {
+        let (Some(start), Some(end)) = (self.screen_ref(a.0, a.1), self.screen_ref(b.0, b.1)) else { return false };
+        self.set_selection(Some(&sys::GhosttySelection { start, end, rectangle }));
+        true
+    }
+
+    /// Select by word or line from the unit under `anchor` to the unit under `point`, in whichever
+    /// direction the pointer went; both units stay whole (VTE's drag after a double or triple
+    /// click). `SelectUnit::Char` selects the cells in between, both included.
+    pub fn select_units(&mut self, anchor: ScreenPoint, point: ScreenPoint, unit: SelectUnit) -> bool {
+        let span = |t: &Self, p| match unit {
+            SelectUnit::Char => (p, p),
+            SelectUnit::Word => t.word_span(p),
+            SelectUnit::Line => t.line_span(p),
+        };
+        let (a0, a1) = span(self, anchor);
+        let (p0, p1) = span(self, point);
+        let start = if key(p0) < key(a0) { p0 } else { a0 };
+        let end = if key(p1) > key(a1) { p1 } else { a1 };
+        self.set_screen_selection(start, end, false)
+    }
+
+    /// Select the cells (both included) of the rectangle spanned by `a` and `b`.
+    pub fn select_block(&mut self, a: ScreenPoint, b: ScreenPoint) -> bool {
+        self.set_screen_selection(a, b, true)
+    }
+
+    /// Character selection between two *boundaries* (`x` from 0 to the column count: the gap left
+    /// of column `x`). Like VTE the pointer picks the nearer gap, so a selection only starts once
+    /// the drag crosses half a cell, and a plain click selects nothing. Returns whether anything is
+    /// selected now.
+    pub fn select_between(&mut self, a: ScreenPoint, b: ScreenPoint) -> bool {
+        let cols = self.size().0.max(1);
+        // the gap after the last column is the one before the next row
+        let norm = |p: ScreenPoint| if p.0 >= cols { (0, p.1 + 1) } else { p };
+        let (a, b) = (norm(a), norm(b));
+        let (lo, hi) = if key(a) <= key(b) { (a, b) } else { (b, a) };
+        if lo == hi {
+            self.clear_selection();
+            return false;
+        }
+        let end = if hi.0 == 0 { (cols - 1, hi.1 - 1) } else { (hi.0 - 1, hi.1) };
+        if !self.set_screen_selection(lo, end, false) {
+            self.clear_selection();
+            return false;
+        }
         true
     }
 
@@ -217,6 +376,61 @@ mod tests {
         t.clear_selection();
         assert!(!t.has_selection());
         assert_eq!(t.selected_text(false), None);
+    }
+
+    fn screen(t: &Terminal, x: u16, y: u16) -> ScreenPoint {
+        t.viewport_to_screen(x, y).unwrap()
+    }
+
+    #[test]
+    fn word_drag_keeps_whole_words() {
+        let mut t = term_with(b"cd /home/toff/foo.txt now\r\nls -la x");
+        // double click on the path selects all of it (VTE word characters)
+        assert!(t.select_units(screen(&t, 6, 0), screen(&t, 6, 0), SelectUnit::Word));
+        assert_eq!(t.selected_text(false).as_deref(), Some("/home/toff/foo.txt"));
+        // drag forward into "now": both words whole
+        assert!(t.select_units(screen(&t, 6, 0), screen(&t, 23, 0), SelectUnit::Word));
+        assert_eq!(t.selected_text(false).as_deref(), Some("/home/toff/foo.txt now"));
+        // drag backwards to "cd"
+        assert!(t.select_units(screen(&t, 6, 0), screen(&t, 1, 0), SelectUnit::Word));
+        assert_eq!(t.selected_text(false).as_deref(), Some("cd /home/toff/foo.txt"));
+        // across rows
+        assert!(t.select_units(screen(&t, 23, 0), screen(&t, 4, 1), SelectUnit::Word));
+        assert_eq!(t.selected_text(false).as_deref(), Some("now\nls -la"));
+    }
+
+    #[test]
+    fn line_drag_selects_whole_rows() {
+        let mut t = term_with(b"  first\r\nsecond line\r\nthird");
+        assert!(t.select_units(screen(&t, 5, 0), screen(&t, 5, 0), SelectUnit::Line));
+        assert_eq!(t.selected_text(false).as_deref(), Some("  first"));
+        // dragging down from the middle of a row keeps whole rows, left to right
+        assert!(t.select_units(screen(&t, 5, 0), screen(&t, 2, 2), SelectUnit::Line));
+        assert_eq!(t.selected_text(false).as_deref(), Some("  first\nsecond line\nthird"));
+        assert!(t.select_units(screen(&t, 9, 2), screen(&t, 0, 1), SelectUnit::Line));
+        assert_eq!(t.selected_text(false).as_deref(), Some("second line\nthird"));
+        // soft-wrapped line counts as one
+        let mut w = Terminal::new(10, 4).unwrap();
+        w.write(b"0123456789abcdef\r\nnext");
+        assert!(w.select_units(screen(&w, 2, 1), screen(&w, 2, 1), SelectUnit::Line));
+        assert_eq!(w.selected_text(false).as_deref(), Some("0123456789abcdef"));
+    }
+
+    #[test]
+    fn char_selection_uses_gaps() {
+        let mut t = term_with(b"hello world\r\nnext");
+        let y = screen(&t, 0, 0).1;
+        assert!(!t.select_between((3, y), (3, y)));
+        assert!(!t.has_selection());
+        assert!(t.select_between((0, y), (5, y)));
+        assert_eq!(t.selected_text(false).as_deref(), Some("hello"));
+        assert!(t.select_between((11, y), (6, y)));
+        assert_eq!(t.selected_text(false).as_deref(), Some("world"));
+        // to the right edge, then into the next row
+        assert!(t.select_between((6, y), (2, y + 1)));
+        assert_eq!(t.selected_text(false).as_deref(), Some("world\nne"));
+        assert!(t.select_between((6, y), (30, y)));
+        assert_eq!(t.selected_text(false).as_deref(), Some("world"));
     }
 
     #[test]

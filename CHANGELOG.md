@@ -15,6 +15,12 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `vte.sh`, screen reader text (role terminal, `GtkAccessibleText`), cursor and text blinking, bold-is-bright, and starting the shell on the host from inside a Flatpak sandbox (`flatpak-spawn --host`). Not complete yet, see `docs/LIBGHOSTTY.md`.
 
 ### Changed
+- libghostty engine: mouse selection works like VTE (GNOME Console). Single click and drag
+  selects characters from the nearest gap between cells (a plain click selects nothing), double
+  click selects a word (paths, e-mail addresses and URLs count as one word) and dragging adds whole
+  words, triple click selects the whole line from the left to the right edge and dragging adds
+  whole lines, Shift+click extends the selection, dragging above or below the text scrolls.
+  Whole lines are drawn selected across the full width.
 - The repository moved to the freiversum organization: https://github.com/freiversum/parkett. Old `github.com/linuxundich/parkett` links and clone URLs redirect.
 - README restructured: feature grid, screenshots beside the text, facts at a glance.
 - Internal: panes, tabs and the window no longer touch the VTE widget directly; they use new
@@ -22,6 +28,9 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `app/src/backend.rs`. No visible change.
 
 ### Fixed
+- A pane whose remembered folder no longer exists (session, bookmark, template, deleted article
+  folder) starts in the nearest existing parent folder below home, or in home, instead of failing
+  with "Failed to start command" (Flatpak: "Portal call failed").
 - In the Flatpak the terminal view froze at the first scroll (for example the first long output
   such as the `yay` update menu): the shell kept running and took input, but nothing was redrawn
   until the window was resized, with the VTE and the libghostty engine alike. The scrollbar is now

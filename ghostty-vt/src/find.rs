@@ -41,7 +41,7 @@ impl Terminal {
         Scrollbar { total: s.total, offset: s.offset, len: s.len }
     }
 
-    fn screen_ref(&self, x: u16, y: u64) -> Option<sys::GhosttyGridRef> {
+    pub(crate) fn screen_ref(&self, x: u16, y: u64) -> Option<sys::GhosttyGridRef> {
         let p = sys::GhosttyPoint {
             tag: sys::GhosttyPointTag_GHOSTTY_POINT_TAG_SCREEN,
             value: sys::GhosttyPointValue { coordinate: sys::GhosttyPointCoordinate { x, y: y as u32 } },

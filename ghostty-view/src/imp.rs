@@ -1,7 +1,7 @@
 use crate::a11y::{self, Granularity};
 use crate::links::{Detector, Link, RowText, Span};
 use crate::search::{self, Match};
-use ghostty_vt::edit::PasteResult;
+use ghostty_vt::edit::{PasteResult, ScreenPoint, SelectUnit};
 use ghostty_vt::input::{self, KeyEncoder, KeyEvent, MouseAction, MouseEncoder, MouseEvent, MouseGeometry};
 use ghostty_vt::render::{self, CursorShape, Frame, RenderState, Rgb};
 use ghostty_vt::{Prompt, Terminal};
@@ -60,6 +60,15 @@ pub(crate) struct State {
     rows: u16,
 }
 
+/// Start of a mouse selection: the cell under the press (word and line units) and the gap between
+/// cells nearest to it (character unit, see `Terminal::select_between`), both in screen rows.
+#[derive(Clone, Copy, Debug)]
+struct Anchor {
+    cell: ScreenPoint,
+    gap: ScreenPoint,
+    unit: SelectUnit,
+}
+
 pub struct GhosttyView {
     pub(crate) state: RefCell<Option<State>>,
     font: RefCell<pango::FontDescription>,
@@ -73,8 +82,15 @@ pub struct GhosttyView {
     origin: Cell<(f32, f32)>,
     focused: Cell<bool>,
     im: gtk::IMMulticontext,
-    /// Cell where the current drag selection started.
-    anchor: Cell<Option<(u16, u16)>>,
+    /// Where the last mouse selection started and by which unit; kept after the release so that
+    /// Shift+click can extend it (VTE).
+    anchor: Cell<Option<Anchor>>,
+    /// Button 1 is held for a selection: motion extends it.
+    selecting: Cell<bool>,
+    /// Last pointer position during a selection drag (for autoscroll ticks).
+    drag_pos: Cell<(f64, f64)>,
+    /// Timer that scrolls while the pointer is above or below the text during a drag.
+    autoscroll: RefCell<Option<glib::SourceId>>,
     /// Mouse buttons currently held (bit per button number).
     buttons: Cell<u32>,
     /// The running press goes to the program, not to the selection.
@@ -135,6 +151,9 @@ impl Default for GhosttyView {
             focused: Cell::new(false),
             im: gtk::IMMulticontext::new(),
             anchor: Cell::new(None),
+            selecting: Cell::new(false),
+            drag_pos: Cell::new((0.0, 0.0)),
+            autoscroll: RefCell::new(None),
             buttons: Cell::new(0),
             reporting: Cell::new(false),
             unsafe_paste_cbs: RefCell::new(Vec::new()),
@@ -1297,21 +1316,7 @@ impl GhosttyView {
             }
             match button {
                 3 => self.show_menu(x, y),
-                1 => {
-                    let cell = self.cell_at(x, y);
-                    self.anchor.set(Some(cell));
-                    self.with_state_mut(|s| match n_press {
-                        2 => {
-                            s.term.select_word(cell.0, cell.1);
-                        }
-                        3 => {
-                            s.term.select_line(cell.0, cell.1);
-                        }
-                        _ => s.term.clear_selection(),
-                    });
-                    self.selection_changed();
-                    self.obj().queue_draw();
-                }
+                1 => self.start_selection(n_press, mods & input::MOD_SHIFT != 0, x, y),
                 2 => self.paste_primary(),
                 _ => {}
             }
@@ -1325,7 +1330,8 @@ impl GhosttyView {
                 self.reporting.set(false);
             }
             if button == 1 && !was_reported {
-                self.anchor.set(None);
+                self.selecting.set(false);
+                self.stop_autoscroll();
                 // Selecting copies to the primary selection (middle click pastes it).
                 if self.with_state(|s| s.term.has_selection()).unwrap_or(false) {
                     self.copy_to(&self.obj().primary_clipboard(), false);
@@ -1346,12 +1352,112 @@ impl GhosttyView {
                 return;
             }
         }
-        if let Some(a) = self.anchor.get() {
-            let c = self.cell_at(x, y);
-            let rect = state.contains(gdk::ModifierType::ALT_MASK);
-            self.with_state_mut(|s| s.term.select_range(a, c, rect));
+        if self.selecting.get() {
+            self.drag_pos.set((x, y));
+            self.extend_selection(x, y, state.contains(gdk::ModifierType::ALT_MASK));
+            self.update_autoscroll(y);
+        }
+    }
+
+    /// Mouse selection like VTE (GNOME Console): a single click only sets the start (dragging
+    /// selects characters), a double click selects the word and dragging adds whole words, a triple
+    /// click selects the whole line from the left to the right edge and dragging adds whole lines.
+    /// Shift+click extends the existing selection to the pointer, keeping its unit.
+    fn start_selection(&self, n_press: i32, shift: bool, x: f64, y: f64) {
+        let unit = match n_press {
+            ..=1 => SelectUnit::Char,
+            2 => SelectUnit::Word,
+            _ => SelectUnit::Line,
+        };
+        self.selecting.set(true);
+        self.drag_pos.set((x, y));
+        if shift && n_press == 1 && self.anchor.get().is_some() && self.has_selection() {
+            self.extend_selection(x, y, false);
+            return;
+        }
+        let Some((cell, gap)) = self.screen_point(x, y) else { return };
+        self.anchor.set(Some(Anchor { cell, gap, unit }));
+        if unit == SelectUnit::Char {
+            self.with_state_mut(|s| s.term.clear_selection());
             self.selection_changed();
             self.obj().queue_draw();
+        } else {
+            self.extend_selection(x, y, false);
+        }
+    }
+
+    /// Select from the anchor to the pointer at (`x`, `y`); `block` (Alt) selects a rectangle.
+    fn extend_selection(&self, x: f64, y: f64, block: bool) {
+        let (Some(a), Some((cell, gap))) = (self.anchor.get(), self.screen_point(x, y)) else { return };
+        self.with_state_mut(|s| match a.unit {
+            SelectUnit::Char if block => s.term.select_block(a.cell, cell),
+            SelectUnit::Char => s.term.select_between(a.gap, gap),
+            unit => s.term.select_units(a.cell, cell, unit),
+        });
+        self.selection_changed();
+        self.obj().queue_draw();
+    }
+
+    /// Screen cell under the pointer and the gap between cells nearest to it. Above the text the
+    /// gap is the start of the top row, below it the end of the bottom row, so a drag out of the
+    /// view selects up to the edge.
+    fn screen_point(&self, x: f64, y: f64) -> Option<(ScreenPoint, ScreenPoint)> {
+        let (cw, ch) = self.cell.get();
+        let (px, py) = self.pad.get();
+        let (cols, rows) = self.with_state(|s| (s.cols, s.rows))?;
+        let (vx, vy) = self.cell_at(x, y);
+        let cell = self.with_state(|s| s.term.viewport_to_screen(vx, vy)).flatten()?;
+        let (rx, ry) = (x - px, y - py);
+        let gap_x = if ry < 0.0 {
+            0
+        } else if ry >= rows as f64 * ch {
+            cols
+        } else {
+            ((rx / cw).round().max(0.0) as u16).min(cols)
+        };
+        Some((cell, (gap_x, cell.1)))
+    }
+
+    /// Rows to scroll per tick while dragging outside the text: up (-1), down (1) or none.
+    fn autoscroll_direction(&self, y: f64) -> isize {
+        let (_, py) = self.pad.get();
+        if y < py {
+            -1
+        } else if y > self.obj().height() as f64 - py {
+            1
+        } else {
+            0
+        }
+    }
+
+    fn update_autoscroll(&self, y: f64) {
+        if self.autoscroll_direction(y) == 0 {
+            self.stop_autoscroll();
+            return;
+        }
+        if self.autoscroll.borrow().is_some() {
+            return;
+        }
+        let w = self.obj().downgrade();
+        let id = glib::timeout_add_local(std::time::Duration::from_millis(50), move || {
+            let Some(v) = w.upgrade() else { return glib::ControlFlow::Break };
+            let imp = v.imp();
+            let (x, y) = imp.drag_pos.get();
+            let dir = imp.autoscroll_direction(y);
+            if !imp.selecting.get() || dir == 0 {
+                imp.autoscroll.borrow_mut().take();
+                return glib::ControlFlow::Break;
+            }
+            imp.with_state_mut(|s| s.term.scroll(dir));
+            imp.extend_selection(x, y, false);
+            glib::ControlFlow::Continue
+        });
+        *self.autoscroll.borrow_mut() = Some(id);
+    }
+
+    fn stop_autoscroll(&self) {
+        if let Some(id) = self.autoscroll.borrow_mut().take() {
+            id.remove();
         }
     }
 
@@ -1539,9 +1645,11 @@ impl GhosttyView {
                 snapshot.restore();
             };
 
-            // Selection only shows where there is text: empty cells after the last character of a row
-            // (and empty rows) are not drawn as selected, like in VTE.
+            // Selection shows where there is text; empty cells after the last character are drawn
+            // selected only when the selection runs on past the row's end (line selection, rows in
+            // the middle of a multi-row selection), so whole lines show from edge to edge like in VTE.
             let last_text = row.iter().rposition(|c| !c.text.is_empty() && !c.spacer);
+            let runs_on = row.iter().rev().find(|c| !c.spacer).is_some_and(|c| c.selected);
             for (x, cell) in row.iter().enumerate() {
                 if cell.spacer {
                     continue;
@@ -1555,7 +1663,7 @@ impl GhosttyView {
                 }
                 let mut bg = cell.bg;
                 let mut inverse = cell.flags & render::INVERSE != 0;
-                let selected = cell.selected && last_text.is_some_and(|l| x <= l);
+                let selected = cell.selected && (runs_on || last_text.is_some_and(|l| x <= l));
                 if (selected && highlight.is_none()) || block_at(x, y) {
                     inverse = !inverse;
                 }

@@ -793,7 +793,19 @@ impl Terminal {
         };
         let dir = expand_home(profile.directory.trim())
             .or_else(|| self.0.cwd_at_start.clone())
-            .or_else(|| glib::home_dir().to_str().map(String::from));
+            .or_else(|| glib::home_dir().to_str().map(String::from))
+            // The folder may be gone since (session, bookmark, deleted article folder): the
+            // nearest existing parent instead of a failed start
+            .map(|d| {
+                let home = glib::home_dir();
+                // The Flatpak sandbox sees only the home folder of the host: other paths are
+                // trusted as they are
+                let sandbox = parkett_core::pty::in_flatpak();
+                let is_dir = |p: &std::path::Path| p.is_dir() || (sandbox && !p.starts_with(&home));
+                parkett_core::paths::existing_dir(std::path::Path::new(&d), &home, is_dir)
+                    .to_string_lossy()
+                    .into_owned()
+            });
         // Call to a running instance: its environment instead of Parkett's (QA-08)
         let (env, clean_env) = match &self.0.environment {
             Some(caller) => {
